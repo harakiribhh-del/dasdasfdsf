@@ -13,7 +13,7 @@ jobs:
           gradle-version: 9.8.0
       - name: Escribir el codigo
         run: |
-          mkdir -p src/main/resources src/main/java/com/ejemplo/mesa/
+          mkdir -p src/main/resources src/main/java/com/ejemplo/mesa/mixin
           cat > settings.gradle <<'FIN'
           pluginManagement {
               repositories {
@@ -27,7 +27,7 @@ jobs:
           plugins {
               id 'net.fabricmc.fabric-loom' version '1.19.7'
           }
-          version = '0.3.0'
+          version = '0.4.0'
           group = 'com.ejemplo'
 
           dependencies {
@@ -42,9 +42,10 @@ jobs:
           {
             "schemaVersion": 1,
             "id": "mesa_inventario",
-            "version": "0.3.0",
+            "version": "0.4.0",
             "name": "Mesa de Inventario",
             "environment": "client",
+            "mixins": ["mesa.mixins.json"],
             "entrypoints": { "client": ["com.ejemplo.mesa.MesaInventario", "com.ejemplo.mesa.Estaciones"] },
             "depends": { "fabricloader": ">=0.20.1", "minecraft": "~26.4", "java": ">=25", "fabric-api": "*" }
           }
@@ -469,6 +470,7 @@ jobs:
           import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
           import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
           import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.screens.Screen;
           import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
           import net.minecraft.client.renderer.SubmitNodeCollector;
           import net.minecraft.client.renderer.item.ItemStackRenderState;
@@ -509,8 +511,22 @@ jobs:
               private float[] alzado, caida;
               private ItemStack[] previo;
 
+              private static Estaciones instancia;
+
+              // Lo llama GuiMixin antes de mostrar una pantalla: así el menú original no llega a dibujarse
+              public static boolean interceptar(Screen pantalla) {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (instancia == null || mc.player == null || mc.level == null || instancia.tipo != Tipo.NINGUNA) return false;
+                  if (!(pantalla instanceof AbstractContainerScreen<?> contenedor)) return false;
+                  AbstractContainerMenu menu = contenedor.getMenu();
+                  if (menu == mc.player.inventoryMenu || mc.player.containerMenu != menu) return false;
+                  instancia.abrir(mc, menu);
+                  return instancia.tipo != Tipo.NINGUNA;
+              }
+
               @Override
               public void onInitializeClient() {
+                  instancia = this;
                   ClientTickEvents.START_CLIENT_TICK.register(this::tick);
                   LevelRenderEvents.COLLECT_SUBMITS.register(context -> {
                       if (tipo != Tipo.NINGUNA) {
@@ -751,7 +767,7 @@ jobs:
                   mirado = null;
                   espera = 4;
                   abre = 0;
-                  mc.gui.setScreen(null);
+                  if (mc.gui.screen() != null) mc.gui.setScreen(null);
                   mc.options.keyUse.setDown(false);
                   if (tipo != Tipo.BAUL) {
                       mc.gui.hud.setOverlayMessage(Component.literal("Agachate para abrir la mochila"), false);
@@ -908,6 +924,34 @@ jobs:
                       n /= 10;
                   } while (n > 0);
               }
+          }
+          FIN
+          cat > src/main/java/com/ejemplo/mesa/mixin/GuiMixin.java <<'FIN'
+          package com.ejemplo.mesa.mixin;
+
+          import com.ejemplo.mesa.Estaciones;
+          import net.minecraft.client.gui.Gui;
+          import net.minecraft.client.gui.screens.Screen;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(Gui.class)
+          public class GuiMixin {
+              @Inject(method = "setScreen", at = @At("HEAD"), cancellable = true)
+              private void mesa$interceptar(Screen pantalla, CallbackInfo ci) {
+                  if (Estaciones.interceptar(pantalla)) ci.cancel();
+              }
+          }
+          FIN
+          cat > src/main/resources/mesa.mixins.json <<'FIN'
+          {
+            "required": true,
+            "package": "com.ejemplo.mesa.mixin",
+            "compatibilityLevel": "JAVA_25",
+            "client": ["GuiMixin"],
+            "injectors": { "defaultRequire": 0 }
           }
           FIN
       - name: Crear el jar
