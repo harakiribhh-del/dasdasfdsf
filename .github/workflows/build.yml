@@ -27,7 +27,7 @@ jobs:
           plugins {
               id 'net.fabricmc.fabric-loom' version '1.19.7'
           }
-          version = '0.2.0'
+          version = '0.3.0'
           group = 'com.ejemplo'
 
           dependencies {
@@ -42,10 +42,10 @@ jobs:
           {
             "schemaVersion": 1,
             "id": "mesa_inventario",
-            "version": "0.2.0",
+            "version": "0.3.0",
             "name": "Mesa de Inventario",
             "environment": "client",
-            "entrypoints": { "client": ["com.ejemplo.mesa.MesaInventario"] },
+            "entrypoints": { "client": ["com.ejemplo.mesa.MesaInventario", "com.ejemplo.mesa.Estaciones"] },
             "depends": { "fabricloader": ">=0.20.1", "minecraft": "~26.4", "java": ">=25", "fabric-api": "*" }
           }
           FIN
@@ -458,6 +458,455 @@ jobs:
               private static void tocar(SoundEvent s, float volumen, float tono) {
                   var jugador = Minecraft.getInstance().player;
                   if (jugador != null) jugador.playSound(s, volumen, tono);
+              }
+          }
+          FIN
+          cat > src/main/java/com/ejemplo/mesa/Estaciones.java <<'FIN'
+          package com.ejemplo.mesa;
+
+          import com.mojang.blaze3d.vertex.PoseStack;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+          import net.minecraft.client.renderer.SubmitNodeCollector;
+          import net.minecraft.client.renderer.item.ItemStackRenderState;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.core.Direction;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.world.inventory.*;
+          import net.minecraft.world.item.Item;
+          import net.minecraft.world.item.ItemDisplayContext;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.item.Items;
+          import net.minecraft.world.level.ClipContext;
+          import net.minecraft.world.level.LightLayer;
+          import net.minecraft.world.phys.BlockHitResult;
+          import net.minecraft.world.phys.HitResult;
+          import net.minecraft.world.phys.Vec3;
+          import org.joml.Matrix3f;
+          import org.joml.Matrix4f;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class Estaciones implements ClientModInitializer {
+              private enum Tipo { NINGUNA, MESA, HORNO, BAUL }
+
+              // Cada casilla es un cuadrado en el mundo: centro, derecha, arriba, frente y tamaño
+              private record Hueco(int slot, Vec3 c, Vec3 r, Vec3 u, Vec3 n, double lado, boolean fondo, boolean visible) {}
+
+              private static final Vec3 ARRIBA = new Vec3(0, 1, 0);
+              private final List<Hueco> estacion = new ArrayList<>();
+              private final List<Hueco> mochila = new ArrayList<>();
+              private Tipo tipo = Tipo.NINGUNA;
+              private BlockPos bloque;
+              private Hueco mirado;
+              private int idMenu, espera, pendiente = -1;
+              private float abre;
+              private long ultimo;
+              private float[] alzado, caida;
+              private ItemStack[] previo;
+
+              @Override
+              public void onInitializeClient() {
+                  ClientTickEvents.START_CLIENT_TICK.register(this::tick);
+                  LevelRenderEvents.COLLECT_SUBMITS.register(context -> {
+                      if (tipo != Tipo.NINGUNA) {
+                          dibujar(context.poseStack(), context.submitNodeCollector(),
+                                  context.levelState().cameraRenderState.pos);
+                      }
+                  });
+              }
+
+              private void tick(Minecraft mc) {
+                  var p = mc.player;
+                  if (p == null || mc.level == null || !p.isAlive()) {
+                      tipo = Tipo.NINGUNA;
+                      return;
+                  }
+                  AbstractContainerMenu menu = p.containerMenu;
+                  var pantalla = mc.gui.screen();
+                  if (tipo == Tipo.NINGUNA) {
+                      if (menu != p.inventoryMenu && pantalla instanceof AbstractContainerScreen<?>) abrir(mc, menu);
+                      return;
+                  }
+                  if (menu == p.inventoryMenu || menu.containerId != idMenu) {
+                      tipo = Tipo.NINGUNA;
+                      return;
+                  }
+                  if (pantalla != null) return;
+
+                  boolean cerrar = p.hurtTime > 0 || p.position().distanceTo(Vec3.atCenterOf(bloque)) > 5;
+                  while (mc.options.keyInventory.consumeClick()) cerrar = true;
+
+                  mirado = buscar(p.getEyePosition(), p.getLookAngle(), activos(mc));
+                  if (espera > 0) {
+                      espera--;
+                      while (mc.options.keyAttack.consumeClick()) { }
+                      while (mc.options.keyUse.consumeClick()) { }
+                      if (espera == 0 && pendiente >= 0) colocar(mc, menu, pendiente, tipo == Tipo.MESA ? 1 : 0);
+                  } else {
+                      while (!cerrar && mc.options.keyAttack.consumeClick()) cerrar = clic(mc, menu, false);
+                      while (!cerrar && mc.options.keyUse.consumeClick()) cerrar = clic(mc, menu, true);
+                      while (mc.options.keyDrop.consumeClick()) {
+                          if (mirado != null) click(mc, menu, mirado.slot, 0, ContainerInput.THROW);
+                      }
+                  }
+                  mc.options.keyAttack.setDown(false);
+                  mc.options.keyUse.setDown(false);
+
+                  if (cerrar) {
+                      tipo = Tipo.NINGUNA;
+                      p.closeContainer();
+                      Sonidos.cerrar();
+                      return;
+                  }
+                  if (mirado != null && !menu.getSlot(mirado.slot).getItem().isEmpty()) {
+                      ItemStack s = menu.getSlot(mirado.slot).getItem();
+                      mc.gui.hud.setOverlayMessage(Component.empty().append(s.getHoverName()).append(" x" + s.getCount()), false);
+                  }
+              }
+
+              private List<Hueco> activos(Minecraft mc) {
+                  List<Hueco> lista = new ArrayList<>(estacion);
+                  // En mesa y horno la mochila solo aparece agachado (o si llevás algo en la mano)
+                  if (tipo == Tipo.BAUL || mc.options.keyShift.isDown() || !mc.player.containerMenu.getCarried().isEmpty()) {
+                      lista.addAll(mochila);
+                  }
+                  return lista;
+              }
+
+              private Hueco buscar(Vec3 ojo, Vec3 dir, List<Hueco> lista) {
+                  Hueco mejor = null;
+                  double cerca = 5;
+                  for (Hueco h : lista) {
+                      double d = dir.dot(h.n);
+                      if (d > -0.001) continue;
+                      double t = h.c.subtract(ojo).dot(h.n) / d;
+                      if (t < 0 || t >= cerca) continue;
+                      Vec3 q = ojo.add(dir.scale(t)).subtract(h.c);
+                      if (Math.abs(q.dot(h.r)) <= h.lado / 2 && Math.abs(q.dot(h.u)) <= h.lado / 2) {
+                          mejor = h;
+                          cerca = t;
+                      }
+                  }
+                  return mejor;
+              }
+
+              private void click(Minecraft mc, AbstractContainerMenu menu, int slot, int boton, ContainerInput modo) {
+                  mc.gameMode.handleContainerInput(menu.containerId, slot, boton, modo, mc.player);
+              }
+
+              private boolean clic(Minecraft mc, AbstractContainerMenu menu, boolean derecho) {
+                  if (mirado == null) return true; // clic al aire: te alejás de la estación
+                  int s = mirado.slot;
+                  boolean propia = s < menu.slots.size() - 36;
+                  boolean llevaba = !menu.getCarried().isEmpty();
+                  int resultado = tipo == Tipo.MESA ? 0 : tipo == Tipo.HORNO ? 2 : -1;
+                  if (tipo == Tipo.BAUL && mc.options.keyShift.isDown()) {
+                      click(mc, menu, s, 0, ContainerInput.QUICK_MOVE);
+                  } else if (llevaba) {
+                      click(mc, menu, s, derecho ? 1 : 0, ContainerInput.PICKUP);
+                  } else if (tipo == Tipo.BAUL || !propia) {
+                      click(mc, menu, s, derecho ? 1 : 0, ContainerInput.PICKUP);
+                  } else if (s == resultado) {
+                      click(mc, menu, s, 0, derecho ? ContainerInput.PICKUP : ContainerInput.QUICK_MOVE);
+                  } else if (derecho && !mc.player.getMainHandItem().isEmpty()) {
+                      colocar(mc, menu, s, tipo == Tipo.MESA ? 1 : 0);
+                      return false;
+                  } else {
+                      click(mc, menu, s, 0, ContainerInput.QUICK_MOVE);
+                  }
+                  if (llevaba) Sonidos.dejar(); else Sonidos.agarrar();
+                  return false;
+              }
+
+              // Pasa lo que tenés en la mano a la casilla: uno en la mesa, todo en el horno
+              private void colocar(Minecraft mc, AbstractContainerMenu menu, int destino, int boton) {
+                  int mano = menu.slots.size() - 9 + mc.player.getInventory().getSelectedSlot();
+                  ItemStack enMano = menu.getSlot(mano).getItem(), ahi = menu.getSlot(destino).getItem();
+                  if (enMano.isEmpty() || !menu.getCarried().isEmpty()) return;
+                  if (!ahi.isEmpty() && !ItemStack.isSameItemSameComponents(enMano, ahi)) {
+                      mc.gui.hud.setOverlayMessage(Component.literal("Ahí ya hay otra cosa"), false);
+                      return;
+                  }
+                  click(mc, menu, mano, 0, ContainerInput.PICKUP);
+                  click(mc, menu, destino, boton, ContainerInput.PICKUP);
+                  click(mc, menu, mano, 0, ContainerInput.PICKUP);
+                  Sonidos.dejar();
+              }
+
+              private void abrir(Minecraft mc, AbstractContainerMenu menu) {
+                  Tipo nuevo;
+                  if (menu instanceof CraftingMenu) nuevo = Tipo.MESA;
+                  else if (menu instanceof AbstractFurnaceMenu) nuevo = Tipo.HORNO;
+                  else if (menu instanceof ChestMenu || menu instanceof ShulkerBoxMenu
+                          || menu instanceof DispenserMenu || menu instanceof HopperMenu) nuevo = Tipo.BAUL;
+                  else return; // lo demás (encantar, yunque, aldeanos) queda normal
+
+                  var p = mc.player;
+                  Vec3 ojo = p.getEyePosition();
+                  BlockHitResult golpe = mc.level.clip(new ClipContext(ojo, ojo.add(p.getLookAngle().scale(6)),
+                          ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, p));
+                  if (golpe.getType() == HitResult.Type.MISS) return; // vagonetas, burros, etc.
+
+                  tipo = nuevo;
+                  bloque = golpe.getBlockPos();
+                  idMenu = menu.containerId;
+                  estacion.clear();
+                  mochila.clear();
+                  Direction mira = p.getDirection();
+                  Vec3 f = new Vec3(mira.getStepX(), 0, mira.getStepZ());
+                  Vec3 r = new Vec3(-f.z, 0, f.x);
+                  Vec3 centro = Vec3.atCenterOf(bloque);
+                  Vec3 techo = centro.add(ARRIBA.scale(0.505));
+                  Vec3 cara = centro.subtract(f.scale(0.505));
+                  Vec3 fn = f.scale(-1);
+                  boolean libre = mc.level.getBlockState(bloque.above()).isAir();
+                  int inv = menu.slots.size() - 36;
+
+                  if (tipo == Tipo.MESA) {
+                      Vec3 o = libre ? techo : cara;
+                      Vec3 u = libre ? f : ARRIBA;
+                      Vec3 n = libre ? ARRIBA : fn;
+                      for (int i = 0; i < 9; i++) {
+                          Vec3 c = o.add(r.scale((i % 3 - 1) * 0.3)).add(u.scale((1 - i / 3) * 0.3));
+                          estacion.add(new Hueco(1 + i, c, r, u, n, 0.29, false, true));
+                      }
+                      estacion.add(new Hueco(0, o.add(r.scale(0.75)), r, u, n, 0.3, true, true));
+                  } else if (tipo == Tipo.HORNO) {
+                      if (libre) {
+                          estacion.add(new Hueco(0, techo.add(r.scale(-0.23)), r, f, ARRIBA, 0.38, false, true));
+                          estacion.add(new Hueco(2, techo.add(r.scale(0.25)), r, f, ARRIBA, 0.38, false, true));
+                          estacion.add(new Hueco(0, cara.add(ARRIBA.scale(0.25)), r, ARRIBA, fn, 0.48, false, false));
+                      } else {
+                          estacion.add(new Hueco(0, cara.add(ARRIBA.scale(0.24)), r, ARRIBA, fn, 0.4, true, true));
+                          estacion.add(new Hueco(2, cara.add(r.scale(0.75)), r, ARRIBA, fn, 0.4, true, true));
+                      }
+                      estacion.add(new Hueco(1, cara.subtract(ARRIBA.scale(0.26)), r, ARRIBA, fn, 0.44, false, true));
+                  }
+
+                  double a = Math.toRadians(55);
+                  if (tipo != Tipo.BAUL) { // mochila a la izquierda de la estación
+                      Vec3 m = centro.subtract(r.scale(1.1)).subtract(f.scale(0.15)).add(ARRIBA.scale(0.35));
+                      Vec3 u = ARRIBA.scale(Math.sin(a)).add(f.scale(Math.cos(a)));
+                      Vec3 n = ARRIBA.scale(Math.cos(a)).subtract(f.scale(Math.sin(a)));
+                      for (int i = 0; i < 36; i++) {
+                          double v = i < 27 ? 0.16 - (i / 9) * 0.11 : -0.19;
+                          Vec3 c = m.add(r.scale((i % 9 - 4) * 0.11)).add(u.scale(v));
+                          mochila.add(new Hueco(inv + i, c, r, u, n, 0.108, true, true));
+                      }
+                  } else { // panel frente a vos, como el inventario
+                      double giro = Math.toRadians(p.getYRot());
+                      Vec3 ft = new Vec3(-Math.sin(giro), 0, Math.cos(giro));
+                      Vec3 rt = new Vec3(-Math.cos(giro), 0, -Math.sin(giro));
+                      Vec3 u = ARRIBA.scale(Math.sin(a)).add(ft.scale(Math.cos(a)));
+                      Vec3 n = ARRIBA.scale(Math.cos(a)).subtract(ft.scale(Math.sin(a)));
+                      Vec3 e = ojo.add(ft.scale(1.15)).subtract(0, 0.55, 0);
+                      int cols = inv == 9 ? 3 : Math.min(9, inv);
+                      int filas = (inv + cols - 1) / cols;
+                      double s = filas > 3 ? 0.115 : 0.135;
+                      double k = 1;
+                      for (int i = -1; i <= 1; i++) {
+                          for (double v : new double[]{-0.5, 0.65}) {
+                              Vec3 q = e.add(rt.scale(i * 0.62)).add(u.scale(v));
+                              var choque = mc.level.clip(new ClipContext(ojo, q,
+                                      ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, p));
+                              if (choque.getType() != HitResult.Type.MISS) {
+                                  k = Math.min(k, 0.9 * choque.getLocation().distanceTo(ojo) / q.distanceTo(ojo));
+                              }
+                          }
+                      }
+                      k = Math.max(0.25, k);
+                      for (int i = 0; i < inv; i++) {
+                          Vec3 c = e.add(rt.scale((i % cols - (cols - 1) / 2.0) * s))
+                                  .add(u.scale(0.05 + (filas - 1 - i / cols) * s));
+                          estacion.add(new Hueco(i, ojo.add(c.subtract(ojo).scale(k)), rt, u, n, s * 0.97 * k, true, true));
+                      }
+                      for (int i = 0; i < 36; i++) {
+                          double v = i < 27 ? -0.1 - (i / 9) * s : -0.12 - 3 * s;
+                          Vec3 c = e.add(rt.scale((i % 9 - 4) * s)).add(u.scale(v));
+                          mochila.add(new Hueco(inv + i, ojo.add(c.subtract(ojo).scale(k)), rt, u, n, s * 0.97 * k, true, true));
+                      }
+                  }
+
+                  // Clic derecho con algo en la mano: se coloca donde apuntaste
+                  pendiente = -1;
+                  ItemStack mano = p.getMainHandItem();
+                  if (!mano.isEmpty() && !mano.isDamageableItem()) {
+                      if (tipo == Tipo.HORNO) {
+                          boolean abajo = golpe.getDirection() != Direction.UP && golpe.getLocation().y - bloque.getY() < 0.5;
+                          pendiente = abajo ? 1 : 0;
+                      } else if (tipo == Tipo.MESA) {
+                          Hueco h = buscar(ojo, p.getLookAngle(), estacion);
+                          if (h != null && h.slot != 0) pendiente = h.slot;
+                      }
+                  }
+
+                  alzado = new float[menu.slots.size()];
+                  caida = new float[menu.slots.size()];
+                  previo = new ItemStack[menu.slots.size()];
+                  mirado = null;
+                  espera = 4;
+                  abre = 0;
+                  mc.gui.setScreen(null);
+                  mc.options.keyUse.setDown(false);
+                  if (tipo != Tipo.BAUL) {
+                      mc.gui.hud.setOverlayMessage(Component.literal("Agachate para abrir la mochila"), false);
+                  }
+                  Sonidos.abrir();
+              }
+
+              private void dibujar(PoseStack pose, SubmitNodeCollector salida, Vec3 camara) {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (mc.player == null || mc.level == null) return;
+                  AbstractContainerMenu menu = mc.player.containerMenu;
+                  if (menu.containerId != idMenu || menu.slots.size() != alzado.length) return;
+
+                  long ahora = System.nanoTime();
+                  float dt = Math.min(0.05f, (ahora - ultimo) / 1.0e9f);
+                  ultimo = ahora;
+                  abre = Math.min(1, abre + dt * 3.5f);
+                  float e = abre * abre * (3 - 2 * abre);
+
+                  ItemStackRenderState fondo = material(Items.DARK_OAK_PLANKS);
+                  ItemStackRenderState oro = material(Items.GOLD_BLOCK);
+                  ItemStackRenderState claro = material(Items.QUARTZ_BLOCK);
+                  ItemStackRenderState oscuro = material(Items.POLISHED_BLACKSTONE);
+
+                  for (Hueco h : activos(mc)) {
+                      if (!h.visible) continue;
+                      int i = h.slot;
+                      ItemStack stack = menu.getSlot(i).getItem();
+                      if (previo[i] == null || !ItemStack.matches(stack, previo[i])) {
+                          if (!stack.isEmpty()) caida[i] = 1;
+                          previo[i] = stack.copy();
+                      }
+                      boolean elegido = mirado != null && mirado.slot == i;
+                      alzado[i] += ((elegido ? 1 : 0) - alzado[i]) * Math.min(1, dt * 14);
+                      caida[i] = Math.max(0, caida[i] - dt * 4);
+
+                      int luz = luz(mc, h.c.add(h.n.scale(0.3)));
+                      empujar(pose, h, camara, e);
+                      if (h.fondo) caja(pose, salida, fondo, 0, 0, 0.004, 0.146, 0.146, 0.006, luz);
+                      double m = 0.074;
+                      ItemStackRenderState borde = elegido ? oro : oscuro;
+                      double g = elegido ? 0.012 : 0.005;
+                      caja(pose, salida, borde, 0, m, 0.01, 2 * m, g, 0.006, luz);
+                      caja(pose, salida, borde, 0, -m, 0.01, 2 * m, g, 0.006, luz);
+                      caja(pose, salida, borde, -m, 0, 0.01, g, 2 * m, 0.006, luz);
+                      caja(pose, salida, borde, m, 0, 0.01, g, 2 * m, 0.006, luz);
+                      if (!stack.isEmpty()) {
+                          double z = 0.03 + 0.04 * alzado[i] + 0.12 * caida[i] * caida[i];
+                          objeto(pose, salida, stack, z, luz);
+                          if (stack.getCount() > 1) numero(pose, salida, stack.getCount(), claro, oscuro, luz);
+                      }
+                      pose.popPose();
+                  }
+
+                  if (menu instanceof AbstractFurnaceMenu horno) { // progreso de cocción y combustible
+                      for (Hueco h : estacion) {
+                          if (!h.visible) continue;
+                          float parte = h.slot == 0 ? horno.getBurnProgress() : h.slot == 1 ? horno.getLitProgress() : 0;
+                          if (parte <= 0) continue;
+                          int luz = luz(mc, h.c.add(h.n.scale(0.3)));
+                          empujar(pose, h, camara, e);
+                          double largo = 0.14 * Math.min(1, parte);
+                          caja(pose, salida, h.slot == 0 ? claro : oro, -0.07 + largo / 2, -0.09, 0.015, largo, 0.014, 0.01, luz);
+                          pose.popPose();
+                      }
+                  }
+
+                  ItemStack llevado = menu.getCarried();
+                  if (!llevado.isEmpty()) {
+                      Vec3 ojo = mc.player.getEyePosition(), dir = mc.player.getLookAngle();
+                      Vec3 sobre = mirado != null ? mirado.c.add(mirado.n.scale(0.14)) : ojo.add(dir.scale(0.7));
+                      double giro = Math.toRadians(mc.player.getYRot());
+                      Vec3 r = new Vec3(-Math.cos(giro), 0, -Math.sin(giro));
+                      Vec3 n = dir.scale(-1);
+                      Hueco mano = new Hueco(0, sobre, r, n.cross(r), n, 0.11, false, true);
+                      int luz = luz(mc, ojo);
+                      empujar(pose, mano, camara, 1);
+                      objeto(pose, salida, llevado, 0, luz);
+                      if (llevado.getCount() > 1) numero(pose, salida, llevado.getCount(), claro, oscuro, luz);
+                      pose.popPose();
+                  }
+              }
+
+              private int luz(Minecraft mc, Vec3 donde) {
+                  BlockPos pos = BlockPos.containing(donde);
+                  return Math.max(8, mc.level.getBrightness(LightLayer.BLOCK, pos)) << 4
+                          | mc.level.getBrightness(LightLayer.SKY, pos) << 20;
+              }
+
+              // Coloca el origen en la casilla; adentro todo se mide como si midiera 0.16
+              private void empujar(PoseStack pose, Hueco h, Vec3 camara, float aparece) {
+                  pose.pushPose();
+                  pose.translate(h.c.x - camara.x, h.c.y - camara.y, h.c.z - camara.z);
+                  pose.mulPose(new Matrix4f(new Matrix3f(h.r.toVector3f(), h.u.toVector3f(), h.n.toVector3f())));
+                  float k = (float) (h.lado / 0.16) * (0.3f + 0.7f * aparece);
+                  pose.scale(k, k, k);
+              }
+
+              private ItemStackRenderState material(Item item) {
+                  return preparar(new ItemStack(item));
+              }
+
+              private ItemStackRenderState preparar(ItemStack stack) {
+                  Minecraft mc = Minecraft.getInstance();
+                  ItemStackRenderState estado = new ItemStackRenderState();
+                  mc.getItemModelResolver().updateForTopItem(estado, stack, ItemDisplayContext.FIXED, mc.level, mc.player, 0);
+                  return estado;
+              }
+
+              private void caja(PoseStack pose, SubmitNodeCollector salida, ItemStackRenderState estado,
+                                double x, double y, double z, double ancho, double alto, double fondo, int luz) {
+                  pose.pushPose();
+                  pose.translate(x, y, z);
+                  pose.scale((float) ancho * 2, (float) alto * 2, (float) fondo * 2);
+                  estado.submit(pose, salida, luz, 655360, 0);
+                  pose.popPose();
+              }
+
+              private void objeto(PoseStack pose, SubmitNodeCollector salida, ItemStack stack, double z, int luz) {
+                  ItemStackRenderState estado = preparar(stack);
+                  int capas = stack.getCount() >= 16 ? 3 : stack.getCount() > 1 ? 2 : 1;
+                  for (int i = 0; i < capas; i++) {
+                      pose.pushPose();
+                      pose.translate(i * 0.006, i * 0.006, z + i * 0.01);
+                      if (estado.usesBlockLight()) {
+                          pose.translate(0, 0, 0.02);
+                          pose.scale(0.17f, 0.17f, 0.17f);
+                          pose.mulPose(new Matrix4f().rotateX((float) Math.toRadians(25))
+                                  .rotateY((float) Math.toRadians(45)));
+                      } else {
+                          pose.scale(0.12f, 0.12f, 0.12f);
+                          pose.mulPose(new Matrix4f().rotateY((float) Math.PI));
+                      }
+                      estado.submit(pose, salida, luz, 655360, 0);
+                      pose.popPose();
+                  }
+              }
+
+              private void numero(PoseStack pose, SubmitNodeCollector salida, int n,
+                                  ItemStackRenderState claro, ItemStackRenderState oscuro, int luz) {
+                  int[] formas = {63, 6, 91, 79, 102, 109, 125, 7, 127, 111};
+                  double[][] piezas = {{0, .018, 1}, {.01, .009, 0}, {.01, -.009, 0}, {0, -.018, 1},
+                          {-.01, -.009, 0}, {-.01, .009, 0}, {0, 0, 1}};
+                  double x = 0.054;
+                  do {
+                      for (int i = 0; i < 7; i++) {
+                          if ((formas[n % 10] & (1 << i)) == 0) continue;
+                          double[] q = piezas[i];
+                          double w = q[2] == 1 ? 0.024 : 0.006, h = q[2] == 1 ? 0.006 : 0.022;
+                          caja(pose, salida, claro, x + q[0], -0.04 + q[1], 0.09, w, h, 0.004, luz);
+                          caja(pose, salida, oscuro, x + q[0] + 0.004, -0.044 + q[1], 0.085, w, h, 0.004, luz);
+                      }
+                      x -= 0.033;
+                      n /= 10;
+                  } while (n > 0);
               }
           }
           FIN
