@@ -4,7 +4,6 @@ jobs:
   jar:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -12,8 +11,287 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 9.8.0
-      - run: unzip -o mesa-inventario.zip && cd mesa && gradle build
+      - name: Escribir el codigo
+        run: |
+          mkdir -p src/main/resources src/main/java/com/ejemplo/mesa
+          cat > settings.gradle <<'FIN'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'mesa-inventario'
+          FIN
+          cat > build.gradle <<'FIN'
+          plugins {
+              id 'net.fabricmc.fabric-loom' version '1.19.7'
+          }
+          version = '0.1.0'
+          group = 'com.ejemplo'
+
+          dependencies {
+              minecraft 'com.mojang:minecraft:26.4.1'
+              implementation 'net.fabricmc:fabric-loader:0.20.1'
+              implementation 'net.fabricmc.fabric-api:fabric-api:0.170.0+26.4.1'
+          }
+
+          java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }
+          FIN
+          cat > src/main/resources/fabric.mod.json <<'FIN'
+          {
+            "schemaVersion": 1,
+            "id": "mesa_inventario",
+            "version": "0.1.0",
+            "name": "Mesa de Inventario",
+            "environment": "client",
+            "entrypoints": { "client": ["com.ejemplo.mesa.MesaInventario"] },
+            "depends": { "fabricloader": ">=0.20.1", "minecraft": "~26.4", "java": ">=25", "fabric-api": "*" }
+          }
+          FIN
+          cat > src/main/java/com/ejemplo/mesa/MesaInventario.java <<'FIN'
+          package com.ejemplo.mesa;
+
+          import com.mojang.blaze3d.vertex.PoseStack;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
+          import net.minecraft.client.KeyMapping;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.renderer.SubmitNodeCollector;
+          import net.minecraft.client.renderer.item.ItemStackRenderState;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.world.inventory.ContainerInput;
+          import net.minecraft.world.item.ItemDisplayContext;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.item.Items;
+          import net.minecraft.world.level.LightLayer;
+          import net.minecraft.world.phys.Vec3;
+          import org.joml.Matrix3f;
+          import org.joml.Matrix4f;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class MesaInventario implements ClientModInitializer {
+              // Medidas en bloques: podés ajustarlas a gusto
+              private static final double PASO = 0.16;      // separación entre casillas
+              private static final double DISTANCIA = 1.1;  // qué tan lejos queda la mesa
+              private static final double ALTURA = 0.75;    // cuánto por debajo de los ojos
+              private static final double INCLINACION = Math.toRadians(55);
+              private static final int SIN_OVERLAY = 655360;
+              private static final int FUERA = -999;        // "soltar fuera del inventario"
+              private static final int NADA = -1;
+
+              private record Casilla(int id, double u, double v) {}
+              private final List<Casilla> casillas = new ArrayList<>();
+
+              private boolean abierta;
+              private Vec3 centro, derecha, arriba, normal, origen;
+              private int mirada = NADA;
+
+              @Override
+              public void onInitializeClient() {
+                  crearCasillas();
+                  ClientTickEvents.START_CLIENT_TICK.register(this::tick);
+                  LevelRenderEvents.COLLECT_SUBMITS.register(context -> {
+                      if (abierta) {
+                          dibujar(context.poseStack(), context.submitNodeCollector(),
+                                  context.levelState().cameraRenderState.pos);
+                      }
+                  });
+              }
+
+              private void crearCasillas() {
+                  for (int c = 0; c < 9; c++) {
+                      casillas.add(new Casilla(36 + c, (c - 4) * PASO, -0.40));               // barra rápida
+                      for (int f = 0; f < 3; f++) {
+                          casillas.add(new Casilla(9 + f * 9 + c, (c - 4) * PASO, 0.12 - f * PASO)); // mochila
+                      }
+                  }
+                  for (int i = 0; i < 4; i++) casillas.add(new Casilla(5 + i, (i - 4) * PASO, 0.36)); // armadura
+                  casillas.add(new Casilla(45, 0, 0.36));                                     // mano izquierda
+                  for (int i = 0; i < 4; i++) {                                               // crafteo 2x2
+                      casillas.add(new Casilla(1 + i, (2 + i % 2) * PASO, 0.50 - (i / 2) * PASO));
+                  }
+                  casillas.add(new Casilla(0, 4.4 * PASO, 0.42));                             // resultado
+              }
+
+              private void tick(Minecraft mc) {
+                  var player = mc.player;
+                  if (player == null || mc.level == null || !player.isAlive()) {
+                      abierta = false;
+                      return;
+                  }
+                  if (mc.gui.screen() != null) return; // pausa, chat, etc.
+
+                  // En creativo se deja el inventario normal
+                  if (!abierta) {
+                      if (!player.hasInfiniteMaterials() && !player.isSpectator() && player.containerMenu == player.inventoryMenu) {
+                          while (mc.options.keyInventory.consumeClick()) abrir(mc);
+                      }
+                      return;
+                  }
+
+                  if (player.containerMenu != player.inventoryMenu) {
+                      abierta = false;
+                      return;
+                  }
+                  boolean cerrar = player.position().distanceTo(origen) > 1.5;
+                  while (mc.options.keyInventory.consumeClick()) cerrar = true;
+                  if (cerrar) {
+                      abierta = false;
+                      player.closeContainer(); // devuelve lo que tengas en la mano o en el crafteo
+                      mc.gui.hud.setOverlayMessage(Component.empty(), false);
+                      return;
+                  }
+
+                  mirada = calcularMirada(player.getEyePosition(), player.getLookAngle());
+                  boolean rapido = mc.options.keyShift.isDown();
+
+                  while (mc.options.keyAttack.consumeClick()) clic(mc, 0, rapido ? ContainerInput.QUICK_MOVE : ContainerInput.PICKUP);
+                  while (mc.options.keyUse.consumeClick()) clic(mc, 1, rapido ? ContainerInput.QUICK_MOVE : ContainerInput.PICKUP);
+                  while (mc.options.keyDrop.consumeClick()) clic(mc, 0, ContainerInput.THROW);
+                  while (mc.options.keySwapOffhand.consumeClick()) clic(mc, 40, ContainerInput.SWAP);
+                  for (int i = 0; i < 9; i++) {
+                      while (mc.options.keyHotbarSlots[i].consumeClick()) clic(mc, i, ContainerInput.SWAP);
+                  }
+                  while (mc.options.keyPickItem.consumeClick()) { }
+                  // Evita romper bloques o usar objetos mientras acomodás
+                  for (KeyMapping tecla : new KeyMapping[]{mc.options.keyAttack, mc.options.keyUse}) {
+                      tecla.setDown(false);
+                  }
+
+                  ItemStack visto = mirada >= 0 ? player.inventoryMenu.getSlot(mirada).getItem() : ItemStack.EMPTY;
+                  Component texto = visto.isEmpty() ? Component.empty()
+                          : Component.empty().append(visto.getHoverName()).append(" x" + visto.getCount());
+                  mc.gui.hud.setOverlayMessage(texto, false);
+              }
+
+              private void clic(Minecraft mc, int boton, ContainerInput tipo) {
+                  if (mirada == NADA) return;
+                  if (mirada == FUERA && tipo != ContainerInput.PICKUP) return;
+                  var player = mc.player;
+                  mc.gameMode.handleContainerInput(player.inventoryMenu.containerId, mirada, boton, tipo, player);
+              }
+
+              private void abrir(Minecraft mc) {
+                  var player = mc.player;
+                  double giro = Math.toRadians(player.getYRot());
+                  Vec3 frente = new Vec3(-Math.sin(giro), 0, Math.cos(giro));
+                  Vec3 vertical = new Vec3(0, 1, 0);
+                  derecha = new Vec3(-Math.cos(giro), 0, -Math.sin(giro));
+                  arriba = frente.scale(Math.cos(INCLINACION)).add(vertical.scale(Math.sin(INCLINACION)));
+                  normal = vertical.scale(Math.cos(INCLINACION)).subtract(frente.scale(Math.sin(INCLINACION)));
+                  centro = player.getEyePosition().add(frente.scale(DISTANCIA)).subtract(0, ALTURA, 0);
+                  origen = player.position();
+                  mirada = NADA;
+                  abierta = true;
+              }
+
+              private int calcularMirada(Vec3 ojo, Vec3 dir) {
+                  double frente = dir.dot(normal);
+                  if (frente >= -0.001) return FUERA;
+                  double t = centro.subtract(ojo).dot(normal) / frente;
+                  if (t < 0 || t > 3) return FUERA;
+                  Vec3 punto = ojo.add(dir.scale(t)).subtract(centro);
+                  double u = punto.dot(derecha), v = punto.dot(arriba);
+                  for (Casilla c : casillas) {
+                      if (Math.abs(u - c.u) < PASO / 2 && Math.abs(v - c.v) < PASO / 2) return c.id;
+                  }
+                  boolean sobreLaMesa = Math.abs(u) < 0.81 && v > -0.52 && v < 0.62;
+                  return sobreLaMesa ? NADA : FUERA;
+              }
+
+              private ItemStackRenderState preparar(ItemStack stack) {
+                  Minecraft mc = Minecraft.getInstance();
+                  ItemStackRenderState estado = new ItemStackRenderState();
+                  mc.getItemModelResolver().updateForTopItem(estado, stack, ItemDisplayContext.FIXED, mc.level, mc.player, 0);
+                  return estado;
+              }
+
+              private void dibujar(PoseStack pose, SubmitNodeCollector salida, Vec3 camara) {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (mc.player == null || mc.level == null) return;
+
+                  // Luz del lugar, con un mínimo para que se vea de noche
+                  BlockPos pos = BlockPos.containing(centro);
+                  int bloque = Math.max(8, mc.level.getBrightness(LightLayer.BLOCK, pos));
+                  int cielo = mc.level.getBrightness(LightLayer.SKY, pos);
+                  int luz = bloque << 4 | cielo << 20;
+
+                  pose.pushPose();
+                  pose.translate(centro.x - camara.x, centro.y - camara.y, centro.z - camara.z);
+                  pose.mulPose(new Matrix4f(new Matrix3f(
+                          derecha.toVector3f(), arriba.toVector3f(), normal.toVector3f())));
+
+                  // Mesa: mosaico de tablones. FIXED achica los bloques a la mitad, por eso el x2
+                  ItemStackRenderState tablon = preparar(new ItemStack(Items.SPRUCE_PLANKS));
+                  for (int x = 0; x < 10; x++) {
+                      for (int y = 0; y < 7; y++) {
+                          caja(pose, salida, tablon, -0.729 + x * 0.162, -0.43 + y * 0.162, 0, 0.162, 0.162, 0.02, luz);
+                      }
+                  }
+
+                  ItemStackRenderState hueco = preparar(new ItemStack(Items.STRIPPED_DARK_OAK_WOOD));
+                  ItemStackRenderState marcado = preparar(new ItemStack(Items.STRIPPED_OAK_WOOD));
+                  for (Casilla c : casillas) {
+                      boolean elegida = c.id == mirada;
+                      caja(pose, salida, elegida ? marcado : hueco, c.u, c.v, 0.012, 0.14, 0.14, 0.008, luz);
+                      objeto(pose, salida, mc.player.inventoryMenu.getSlot(c.id).getItem(),
+                              c.u, c.v, elegida ? 0.07 : 0.035, luz);
+                  }
+
+                  // Lo que "tenés en la mano" sigue tu mirada sobre la mesa
+                  ItemStack enMano = mc.player.inventoryMenu.getCarried();
+                  if (!enMano.isEmpty()) {
+                      Vec3 ojo = mc.player.getEyePosition(), dir = mc.player.getLookAngle();
+                      double frente = dir.dot(normal);
+                      if (frente < -0.001) {
+                          Vec3 p = ojo.add(dir.scale(centro.subtract(ojo).dot(normal) / frente)).subtract(centro);
+                          objeto(pose, salida, enMano, p.dot(derecha), p.dot(arriba), 0.14, luz);
+                      }
+                  }
+                  pose.popPose();
+              }
+
+              private void caja(PoseStack pose, SubmitNodeCollector salida, ItemStackRenderState estado,
+                                double x, double y, double z, double ancho, double alto, double fondo, int luz) {
+                  pose.pushPose();
+                  pose.translate(x, y, z);
+                  pose.scale((float) ancho * 2, (float) alto * 2, (float) fondo * 2);
+                  estado.submit(pose, salida, luz, SIN_OVERLAY, 0);
+                  pose.popPose();
+              }
+
+              private void objeto(PoseStack pose, SubmitNodeCollector salida, ItemStack stack,
+                                  double x, double y, double z, int luz) {
+                  if (stack.isEmpty()) return;
+                  ItemStackRenderState estado = preparar(stack);
+                  // Montoncito según la cantidad
+                  int capas = stack.getCount() >= 16 ? 3 : stack.getCount() > 1 ? 2 : 1;
+                  for (int i = 0; i < capas; i++) {
+                      pose.pushPose();
+                      pose.translate(x + i * 0.008, y + i * 0.008, z + i * 0.014);
+                      if (estado.usesBlockLight()) { // bloques: algo girados para que se vean en 3D
+                          pose.translate(0, 0, 0.02);
+                          pose.scale(0.17f, 0.17f, 0.17f);
+                          pose.mulPose(new Matrix4f().rotateX((float) Math.toRadians(25))
+                                  .rotateY((float) Math.toRadians(45)));
+                      } else {
+                          pose.scale(0.12f, 0.12f, 0.12f);
+                          pose.mulPose(new Matrix4f().rotateY((float) Math.PI));
+                      }
+                      estado.submit(pose, salida, luz, SIN_OVERLAY, 0);
+                      pose.popPose();
+                  }
+              }
+          }
+          FIN
+      - name: Crear el jar
+        run: gradle build
       - uses: actions/upload-artifact@v4
         with:
           name: mod
-          path: mesa/build/libs/*.jar
+          path: build/libs/*.jar
